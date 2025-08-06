@@ -4,10 +4,11 @@ import threading
 import time
 import typing as t
 from collections import defaultdict
+from operator import itemgetter
 
 import click
 import redis
-from redis.exceptions import ConnectionError
+from redis.exceptions import ConnectionError, ResponseError
 from rich.live import Live
 from rich.table import Table
 
@@ -26,7 +27,7 @@ class RedisObserver:
 
     def __init__(
         self,
-        host="127.0.0.1",
+        host='127.0.0.1',
         port=6379,
         db=0,
         password: str | None = None,
@@ -38,7 +39,7 @@ class RedisObserver:
         excl_flags: t.Iterable[str] | None = None,
         key_depth=0,
         key_pattern: re.Pattern | None = None,
-        key_sep=":",
+        key_sep=':',
     ):
         if url:
             self.redis = redis.from_url(url)
@@ -83,10 +84,10 @@ class RedisObserver:
                     raise
 
     def handle_event(self, event: RedisRequest):
-        if event["command"].upper().startswith("COMMAND "):
+        if event['command'].upper().startswith('COMMAND '):
             return
         try:
-            cmd, payload = event["command"].split(" ", maxsplit=1)
+            cmd, payload = event['command'].split(' ', maxsplit=1)
         except ValueError:
             return
         cmd = cmd.upper()
@@ -94,24 +95,29 @@ class RedisObserver:
             cmd_info = self.commands[cmd]
         except KeyError:
             return
-        cmd_flags = set(cmd_info["flags"])
+        cmd_flags = set(cmd_info['flags'])
         if self.SKIP_FLAGS.intersection(cmd_flags):
             return
         if self.excl_flags and self.excl_flags.intersection(cmd_flags):
             return
         if self.incl_flags and not self.incl_flags.intersection(cmd_flags):
             return
-        keys: t.Iterable[str] = self.redis.command_getkeys(*event["command"].split(" "))
+        try:
+            keys: t.Iterable[str] = self.redis.command_getkeys(
+                *event['command'].split(' ')
+            )
+        except ResponseError:
+            return
         for key in keys:
             if self.key_depth > 0:
                 key_parts = key.split(self.key_sep)
                 key_prefix = self.key_sep.join(
-                    key_parts[0 : min(self.key_depth, len(key_parts) - 1)]
+                    key_parts[0 : min(self.key_depth, len(key_parts))]
                 )
             else:
                 key_prefix = key
 
-            qual_key = f"{cmd} {key_prefix}"
+            qual_key = f'{cmd} {key_prefix}'
             self.key_count[qual_key] += 1
             self.payload_size[qual_key] += len(payload.encode())
 
@@ -141,8 +147,20 @@ class RedisObserver:
 ########################################################################################################################
 @click.command()
 @click.argument(
-    "url",
-    default="redis://127.0.0.1:6379/0",
+    'url',
+    default='redis://127.0.0.1:6379/0',
+)
+@click.option(
+    '--sort',
+    '-s',
+    default=0,
+    help='Sort column, zero indexed',
+)
+@click.option(
+    '--reverse',
+    '-r',
+    is_flag=True,
+    help='Reverse sort',
 )
 @click.option(
     "--interval",
@@ -151,35 +169,45 @@ class RedisObserver:
     help='Update interval',
 )
 @click.option(
-    "--window", "-w", default=0, help='Rolling window, reset statistics every n seconds'
+    '--window', '-w', default=0, help='Rolling window, reset statistics every n seconds'
 )
 @click.option(
-    "--incl-flags",
-    "-I",
-    default="",
+    '--incl-flags',
+    '-I',
+    default='',
     help='Only display commands that match at least one flag, comma separated',
 )
 @click.option(
-    "--excl-flags",
-    "-X",
-    default="",
+    '--excl-flags',
+    '-X',
+    default='',
     help='Exclude commands that match any flag, comma separated',
 )
 @click.option(
-    "--key-depth",
-    "-d",
+    '--key-depth',
+    '-d',
     default=0,
-    help='Depth at which to group keys by prefix separated by --key-sep, 0 includes the full key',
+    help=(
+        'Depth at which to group keys by prefix separated by --key-sep, 0 includes the full key. '
+        'This option is ignored if --key-pattern is set.'
+    ),
 )
 @click.option(
-    "--key-pattern",
-    "-p",
-    default="",
+    '--key-sep',
+    '-S',
+    default=':',
+    help='Key separator for --key-depth',
+)
+@click.option(
+    '--key-pattern',
+    '-p',
+    default='',
     help='Only display keys which match regex pattern',
 )
-@click.option("--key-sep", "-s", default=":", help='Key separator for --key-depth')
 def observe(
     url: str,
+    sort: int,
+    reverse: bool,
     interval: int,
     window: int,
     incl_flags: str,
@@ -192,8 +220,8 @@ def observe(
         url=url,
         interval=interval,
         window=window,
-        incl_flags=[i for i in incl_flags.split(",") if i],
-        excl_flags=[i for i in excl_flags.split(",") if i],
+        incl_flags=[i for i in incl_flags.split(',') if i],
+        excl_flags=[i for i in excl_flags.split(',') if i],
         key_depth=key_depth,
         key_pattern=re.compile(key_pattern) if key_pattern else None,
         key_sep=key_sep,
@@ -201,23 +229,34 @@ def observe(
 
     def generate_table(data: tuple[dict, dict]):
         table = Table()
-        table.add_column("Command")
-        table.add_column("Key")
-        table.add_column("Flags")
-        table.add_column("Ops/s")
-        table.add_column("Byte/s")
+        table.add_column('Command')
+        table.add_column('Key')
+        table.add_column('Flags')
+        table.add_column('Ops/s')
+        table.add_column('Byte/s')
 
         key_count, payload_size = data
+        rows = []
         for qual_key, count in key_count.items():
-            command, key = qual_key.split(" ", maxsplit=1)
-            table.add_row(
-                command,
-                key,
-                ", ".join(observer.commands[command]["flags"]),
-                f"{count / observer.elapsed:.2f}",
-                f"{payload_size[qual_key] / observer.elapsed:.2f}",
+            command, key = qual_key.split(' ', maxsplit=1)
+            rows.append(
+                (
+                    command,
+                    key,
+                    ', '.join(observer.commands[command]['flags']),
+                    count / observer.elapsed,
+                    payload_size[qual_key] / observer.elapsed,
+                )
             )
-
+        for row in sorted(rows, key=itemgetter(sort), reverse=reverse):
+            fmt_row = []
+            for item in row:
+                if isinstance(item, float):
+                    item = f'{item:.2f}'
+                elif isinstance(item, int):
+                    item = str(item)
+                fmt_row.append(item)
+            table.add_row(*fmt_row)
         return table
 
     with Live(generate_table(({}, {}))) as live:
