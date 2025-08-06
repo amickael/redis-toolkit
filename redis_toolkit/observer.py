@@ -22,9 +22,16 @@ class RedisRequest(t.TypedDict):
 
 
 class RedisObserver:
+    SKIP_FLAGS = {'admin', 'skip_monitor'}
+
     def __init__(
         self,
+        host="127.0.0.1",
+        port=6379,
+        db=0,
+        password: str | None = None,
         *,
+        url: str | None = None,
         interval=1,
         window=0,
         incl_flags: t.Iterable[str] | None = None,
@@ -33,7 +40,10 @@ class RedisObserver:
         key_pattern: re.Pattern | None = None,
         key_sep=":",
     ):
-        self.redis = redis.Redis()
+        if url:
+            self.redis = redis.from_url(url)
+        else:
+            self.redis = redis.Redis(host, port, db, password)
         self.commands = {k.upper(): v for k, v in self.redis.command().items()}
 
         self.interval = interval
@@ -49,9 +59,8 @@ class RedisObserver:
         self.key_pattern = key_pattern
         self.key_sep = key_sep
 
-        self.key_count = defaultdict(int)
-        self.key_size = defaultdict(int)
-        self.payload_size = defaultdict(int)
+        self.key_count: dict[str, int] = defaultdict(int)
+        self.payload_size: dict[str, int] = defaultdict(int)
 
         self.watcher = threading.Thread(target=self.watch)
         self.stop = threading.Event()
@@ -86,7 +95,7 @@ class RedisObserver:
         except KeyError:
             return
         cmd_flags = set(cmd_info["flags"])
-        if "admin" in cmd_flags:
+        if self.SKIP_FLAGS.intersection(cmd_flags):
             return
         if self.excl_flags and self.excl_flags.intersection(cmd_flags):
             return
@@ -104,12 +113,10 @@ class RedisObserver:
 
             qual_key = f"{cmd} {key_prefix}"
             self.key_count[qual_key] += 1
-            self.key_size[qual_key] += len(key.encode())
-            self.payload_size[qual_key] += len(payload.replace(key + " ", "").encode())
+            self.payload_size[qual_key] += len(payload.encode())
 
     def reset_stats(self):
         self.key_count = defaultdict(int)
-        self.key_size = defaultdict(int)
         self.payload_size = defaultdict(int)
         self.start_ts = self.last_ts
 
@@ -118,7 +125,7 @@ class RedisObserver:
         self.start_ts = time.monotonic()
         while not self.stop.is_set():
             self.last_ts = time.monotonic()
-            yield self.key_count, self.key_size, self.payload_size
+            yield self.key_count, self.payload_size
             self.stop.wait(self.interval)
             if 0 < self.window <= self.elapsed:
                 self.reset_stats()
@@ -129,10 +136,70 @@ class RedisObserver:
         self.redis.connection_pool.disconnect()
 
 
-if __name__ == "__main__":
-    r = RedisObserver(window=60, incl_flags=["readonly"])
+########################################################################################################################
+# COMMANDS
+########################################################################################################################
+@click.command()
+@click.argument(
+    "url",
+    default="redis://127.0.0.1:6379/0",
+)
+@click.option(
+    "--interval",
+    "-i",
+    default=1,
+    help='Update interval',
+)
+@click.option(
+    "--window", "-w", default=0, help='Rolling window, reset statistics every n seconds'
+)
+@click.option(
+    "--incl-flags",
+    "-I",
+    default="",
+    help='Only display commands that match at least one flag, comma separated',
+)
+@click.option(
+    "--excl-flags",
+    "-X",
+    default="",
+    help='Exclude commands that match any flag, comma separated',
+)
+@click.option(
+    "--key-depth",
+    "-d",
+    default=0,
+    help='Depth at which to group keys by prefix separated by --key-sep, 0 includes the full key',
+)
+@click.option(
+    "--key-pattern",
+    "-p",
+    default="",
+    help='Only display keys which match regex pattern',
+)
+@click.option("--key-sep", "-s", default=":", help='Key separator for --key-depth')
+def observe(
+    url: str,
+    interval: int,
+    window: int,
+    incl_flags: str,
+    excl_flags: str,
+    key_depth: int,
+    key_pattern: str,
+    key_sep: str,
+):
+    observer = RedisObserver(
+        url=url,
+        interval=interval,
+        window=window,
+        incl_flags=[i for i in incl_flags.split(",") if i],
+        excl_flags=[i for i in excl_flags.split(",") if i],
+        key_depth=key_depth,
+        key_pattern=re.compile(key_pattern) if key_pattern else None,
+        key_sep=key_sep,
+    )
 
-    def generate_table(data: tuple[dict, dict, dict]):
+    def generate_table(data: tuple[dict, dict]):
         table = Table()
         table.add_column("Command")
         table.add_column("Key")
@@ -140,23 +207,21 @@ if __name__ == "__main__":
         table.add_column("Ops/s")
         table.add_column("Byte/s")
 
-        key_count, key_size, payload_size = data
+        key_count, payload_size = data
         for qual_key, count in key_count.items():
             command, key = qual_key.split(" ", maxsplit=1)
-            ops = count / r.elapsed
-            bps = payload_size[qual_key] / r.elapsed
             table.add_row(
                 command,
                 key,
-                ", ".join(r.commands[command]["flags"]),
-                f"{ops:.2f}",
-                f"{bps:.2f}",
+                ", ".join(observer.commands[command]["flags"]),
+                f"{count / observer.elapsed:.2f}",
+                f"{payload_size[qual_key] / observer.elapsed:.2f}",
             )
 
         return table
 
-    with Live(generate_table(({}, {}, {}))) as live:
-        for d in r.start():
+    with Live(generate_table(({}, {}))) as live:
+        for d in observer.start():
             if not all(d):
                 continue
             live.update(generate_table(d))
