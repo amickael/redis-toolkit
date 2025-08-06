@@ -1,9 +1,10 @@
 import redis
 import threading
 from redis.exceptions import ResponseError
-from dataclasses import dataclass
 from collections import defaultdict
 import typing as t
+import re
+import signal
 
 
 class RedisRequest(t.TypedDict):
@@ -15,34 +16,35 @@ class RedisRequest(t.TypedDict):
     command: str
 
 
-@dataclass
-class StatBin:
-    command: str
-    key_size: int
-    payload_size: int
-    count: int
-
-    @property
-    def avg_key_size(self) -> float:
-        return self.key_size / self.count
-
-    @property
-    def avg_payload_size(self) -> float:
-        return self.payload_size / self.count
-
-
 class RedisObserver:
-    def __init__(self):
+    def __init__(
+        self,
+        interval=1,
+        key_depth=0,
+        key_pattern: re.Pattern | None = None,
+        key_sep=":",
+    ):
         self.redis = redis.Redis()
         self.commands = {k.upper(): v for k, v in self.redis.command().items()}
-        self.stats: dict[str, list[StatBin]] = defaultdict(list)
+        self.interval = interval
+
+        self.key_depth = key_depth
+        self.key_pattern = key_pattern
+        self.key_sep = key_sep
+
+        self.key_count = defaultdict(int)
+        self.key_size = defaultdict(int)
+        self.payload_size = defaultdict(int)
+
         self.watcher = threading.Thread(target=self.watch)
-        self._stop = threading.Event()
+        self.stop = threading.Event()
+
+        signal.signal(signal.SIGINT, self.terminate)
 
     def watch(self):
         with self.redis.monitor() as monitor:
             for event in monitor.listen():
-                if self._stop.is_set():
+                if self.stop.is_set():
                     break
                 self.handle_event(event)
 
@@ -53,28 +55,40 @@ class RedisObserver:
             cmd, payload = event["command"].split(" ", maxsplit=1)
         except ValueError:
             return
+        cmd = cmd.upper()
         try:
-            cmd_info = self.commands[cmd.upper()]
+            cmd_info = self.commands[cmd]
         except KeyError:
             return
         if "admin" in cmd_info["flags"]:
             return
-        keys = self.redis.command_getkeys(*event["command"].split(" "))
-        key_size = sum([len(i.encode("utf-8")) for i in keys])
-        payload_size = len(payload.encode("utf-8")) - key_size
-        print(cmd, keys, key_size, payload_size)
+        keys: t.Iterable[str] = self.redis.command_getkeys(*event["command"].split(" "))
+        for key in keys:
+            if self.key_depth > 0:
+                key_parts = key.split(self.key_sep)
+                key_prefix = self.key_sep.join(
+                    key_parts[0 : min(self.key_depth, len(key_parts) - 1)]
+                )
+            else:
+                key_prefix = key
+
+            qual_key = f"{cmd} {key_prefix}"
+            self.key_count[qual_key] += 1
+            self.key_size[qual_key] += len(key.encode())
+            self.payload_size[qual_key] += len(payload.replace(key + " ", "").encode())
 
     def start(self):
         self.watcher.start()
+        while not self.stop.is_set():
+            yield self.key_count, self.key_size, self.payload_size
+            self.stop.wait(self.interval)
+        self.watcher.join()
 
-    def stop(self):
-        self._stop.set()
-        try:
-            self.watcher.join()
-        except RuntimeError:
-            pass
+    def terminate(self, *args, **kwargs):
+        self.stop.set()
 
 
 if __name__ == "__main__":
     r = RedisObserver()
-    r.watch()
+    for i in r.start():
+        print(i)
