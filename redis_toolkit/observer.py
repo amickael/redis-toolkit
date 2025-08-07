@@ -109,7 +109,11 @@ class RedisObserver:
         except ResponseError:
             return
         for key in keys:
-            if self.key_depth > 0:
+            if self.key_pattern:
+                if not (match := self.key_pattern.search(key)):
+                    continue
+                key_prefix = match.group()
+            elif self.key_depth > 0:
                 key_parts = key.split(self.key_sep)
                 key_prefix = self.key_sep.join(
                     key_parts[0 : min(self.key_depth, len(key_parts))]
@@ -213,8 +217,8 @@ def observe(
     incl_flags: str,
     excl_flags: str,
     key_depth: int,
-    key_pattern: str,
     key_sep: str,
+    key_pattern: str,
 ):
     observer = RedisObserver(
         url=url,
@@ -232,7 +236,7 @@ def observe(
         table.add_column('Command')
         table.add_column('Key')
         table.add_column('Flags')
-        table.add_column('Ops/s')
+        table.add_column('Op/s')
         table.add_column('Byte/s')
 
         key_count, payload_size = data
