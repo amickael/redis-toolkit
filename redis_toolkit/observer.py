@@ -287,8 +287,9 @@ def observe(
         table = Table()
         table.add_column('Command')
         table.add_column('Pattern' if key_pattern else 'Prefix')
-        table.add_column('Exemplar')
+        table.add_column('Example')
         table.add_column('Flags')
+        table.add_column('Count')
         table.add_column('Op/s')
         table.add_column('Byte/s')
 
@@ -302,6 +303,7 @@ def observe(
                     key,
                     key_examples[qual_key],
                     ', '.join(observer.commands[command]['flags']),
+                    count,
                     count / observer.elapsed,
                     payload_size[qual_key] / observer.elapsed,
                 )
@@ -321,7 +323,7 @@ def observe(
             for item in row:
                 if isinstance(item, float):
                     item = f'{item:.2f}'
-                elif isinstance(item, int):
+                else:
                     item = str(item)
                 fmt_row.append(item)
             table.add_row(*fmt_row)
