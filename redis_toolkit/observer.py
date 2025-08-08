@@ -37,8 +37,10 @@ class RedisObserver:
         window=0,
         incl_flags: t.Iterable[str] | None = None,
         excl_flags: t.Iterable[str] | None = None,
+        incl_pattern: t.Iterable[re.Pattern] | None = None,
+        excl_pattern: t.Iterable[re.Pattern] | None = None,
         key_depth=0,
-        key_pattern: re.Pattern | None = None,
+        key_pattern: t.Iterable[re.Pattern] | None = None,
         key_sep=':',
     ):
         if url:
@@ -55,13 +57,16 @@ class RedisObserver:
 
         self.incl_flags = set(incl_flags or [])
         self.excl_flags = set(excl_flags or [])
+        self.incl_pattern = incl_pattern or []
+        self.excl_pattern = excl_pattern or []
 
         self.key_depth = key_depth
-        self.key_pattern = key_pattern
+        self.key_pattern = key_pattern or []
         self.key_sep = key_sep
 
         self.key_count: dict[str, int] = defaultdict(int)
         self.payload_size: dict[str, int] = defaultdict(int)
+        self.key_examples: dict[str, str] = defaultdict(str)
 
         self.watcher = threading.Thread(target=self.watch)
         self.stop = threading.Event()
@@ -82,6 +87,16 @@ class RedisObserver:
             except ConnectionError:
                 if not self.stop.is_set():
                     raise
+
+    def is_key_valid(self, key: str) -> bool:
+        for pattern in self.excl_pattern:
+            if pattern.search(key):
+                return False
+        if self.incl_pattern and not any(
+            pattern.search(key) for pattern in self.incl_pattern
+        ):
+            return False
+        return True
 
     def handle_event(self, event: RedisRequest):
         if event['command'].upper().startswith('COMMAND '):
@@ -109,25 +124,36 @@ class RedisObserver:
         except ResponseError:
             return
         for key in keys:
+            if not self.is_key_valid(key):
+                continue
+
+            prefixes = []
             if self.key_pattern:
-                if not (match := self.key_pattern.search(key)):
-                    continue
-                key_prefix = match.group()
+                for pattern in self.key_pattern:
+                    if not pattern.search(key):
+                        continue
+                    prefixes.append(pattern.pattern)
             elif self.key_depth > 0:
                 key_parts = key.split(self.key_sep)
-                key_prefix = self.key_sep.join(
-                    key_parts[0 : min(self.key_depth, len(key_parts))]
+                prefixes.append(
+                    self.key_sep.join(
+                        key_parts[0 : min(self.key_depth, len(key_parts))]
+                    )
                 )
             else:
-                key_prefix = key
+                prefixes.append(key)
 
-            qual_key = f'{cmd} {key_prefix}'
-            self.key_count[qual_key] += 1
-            self.payload_size[qual_key] += len(payload.encode())
+            for prefix in prefixes:
+                qual_key = f'{cmd} {prefix}'
+                if not self.key_examples[qual_key]:
+                    self.key_examples[qual_key] = key
+                self.key_count[qual_key] += 1
+                self.payload_size[qual_key] += len(payload.encode())
 
     def reset_stats(self):
         self.key_count = defaultdict(int)
         self.payload_size = defaultdict(int)
+        self.key_examples = defaultdict(str)
         self.start_ts = self.last_ts
 
     def start(self):
@@ -135,7 +161,7 @@ class RedisObserver:
         self.start_ts = time.monotonic()
         while not self.stop.is_set():
             self.last_ts = time.monotonic()
-            yield self.key_count, self.payload_size
+            yield self.key_count, self.payload_size, self.key_examples
             self.stop.wait(self.interval)
             if 0 < self.window <= self.elapsed:
                 self.reset_stats()
@@ -158,7 +184,7 @@ class RedisObserver:
     '--sort',
     '-s',
     default=0,
-    help='Sort column, zero indexed',
+    help='Sort by column index, zero indexed. Negative values can be used to reference from right-to-left',
 )
 @click.option(
     '--reverse',
@@ -170,27 +196,48 @@ class RedisObserver:
     "--interval",
     "-i",
     default=1,
-    help='Update interval',
+    help='Update interval in seconds',
 )
 @click.option(
-    '--window', '-w', default=0, help='Rolling window, reset statistics every n seconds'
+    "--limit",
+    "-l",
+    default=0,
+    help='Limit number of displayed rows, 0 is infinite',
+)
+@click.option(
+    '--window',
+    '-w',
+    default=0,
+    help='Rolling window, reset statistics every n seconds',
 )
 @click.option(
     '--incl-flags',
-    '-I',
-    default='',
-    help='Only display commands that match at least one flag, comma separated',
+    '-If',
+    multiple=True,
+    help='Only display commands that match at least one flag, may be specified multiple times',
 )
 @click.option(
     '--excl-flags',
-    '-X',
-    default='',
-    help='Exclude commands that match any flag, comma separated',
+    '-Xf',
+    multiple=True,
+    help='Exclude commands that match any flag, may be specified multiple times',
+)
+@click.option(
+    '--incl-pattern',
+    '-Ip',
+    multiple=True,
+    help='Only display keys that match the regex pattern, may be specified multiple times',
+)
+@click.option(
+    '--excl-pattern',
+    '-Xp',
+    multiple=True,
+    help='Exclude keys that match the regex pattern, may be specified multiple times',
 )
 @click.option(
     '--key-depth',
     '-d',
-    default=0,
+    default=1,
     help=(
         'Depth at which to group keys by prefix separated by --key-sep, 0 includes the full key. '
         'This option is ignored if --key-pattern is set.'
@@ -205,41 +252,47 @@ class RedisObserver:
 @click.option(
     '--key-pattern',
     '-p',
-    default='',
-    help='Only display keys which match regex pattern',
+    multiple=True,
+    help='Group keys by regex pattern, may be specified multiple times',
 )
 def observe(
     url: str,
     sort: int,
     reverse: bool,
     interval: int,
+    limit: int,
     window: int,
-    incl_flags: str,
-    excl_flags: str,
+    incl_flags: t.Iterable[str],
+    excl_flags: t.Iterable[str],
+    incl_pattern: t.Iterable[str],
+    excl_pattern: t.Iterable[str],
     key_depth: int,
     key_sep: str,
-    key_pattern: str,
+    key_pattern: t.Iterable[str],
 ):
     observer = RedisObserver(
         url=url,
         interval=interval,
         window=window,
-        incl_flags=[i for i in incl_flags.split(',') if i],
-        excl_flags=[i for i in excl_flags.split(',') if i],
+        incl_flags=incl_flags,
+        excl_flags=excl_flags,
+        incl_pattern=[re.compile(pattern) for pattern in incl_pattern],
+        excl_pattern=[re.compile(pattern) for pattern in excl_pattern],
         key_depth=key_depth,
-        key_pattern=re.compile(key_pattern) if key_pattern else None,
+        key_pattern=[re.compile(pattern) for pattern in key_pattern],
         key_sep=key_sep,
     )
 
-    def generate_table(data: tuple[dict, dict]):
+    def generate_table(data: tuple[dict, dict, dict]):
         table = Table()
         table.add_column('Command')
-        table.add_column('Key')
+        table.add_column('Pattern' if key_pattern else 'Prefix')
+        table.add_column('Exemplar')
         table.add_column('Flags')
         table.add_column('Op/s')
         table.add_column('Byte/s')
 
-        key_count, payload_size = data
+        key_count, payload_size, key_examples = data
         rows = []
         for qual_key, count in key_count.items():
             command, key = qual_key.split(' ', maxsplit=1)
@@ -247,12 +300,23 @@ def observe(
                 (
                     command,
                     key,
+                    key_examples[qual_key],
                     ', '.join(observer.commands[command]['flags']),
                     count / observer.elapsed,
                     payload_size[qual_key] / observer.elapsed,
                 )
             )
-        for row in sorted(rows, key=itemgetter(sort), reverse=reverse):
+
+        for i, row in enumerate(
+            sorted(
+                rows,
+                key=itemgetter(sort if sort >= 0 else len(table.columns) + sort),
+                reverse=reverse,
+            ),
+            start=1,
+        ):
+            if 0 < limit < i:
+                break
             fmt_row = []
             for item in row:
                 if isinstance(item, float):
@@ -263,7 +327,7 @@ def observe(
             table.add_row(*fmt_row)
         return table
 
-    with Live(generate_table(({}, {}))) as live:
+    with Live(generate_table(({}, {}, {}))) as live:
         for d in observer.start():
             if not all(d):
                 continue
