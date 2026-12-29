@@ -43,6 +43,23 @@ redis-toolkit observe -Ip '^session:' -w 60
 redis-toolkit observe -p '^user:\d+:profile' -p '^user:\d+:settings'
 ```
 
+### Example output
+
+Group keys by their first two parts, with the busiest groups at the top:
+
+```
+$ redis-toolkit observe -s 5 -r -d 2 redis://my-host:6379/0
+┏━━━━━━━━━┳━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━━━┓
+┃ Command ┃ Prefix         ┃ Example             ┃ Flags                ┃ Count ┃ Op/s ┃ Byte/s ┃
+┡━━━━━━━━━╇━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━━━┩
+│ GET     │ user:profile   │ user:profile:1001   │ readonly, fast       │ 48    │ 5.32 │ 90.39  │
+│ INCR    │ rate_limit:api │ rate_limit:api:1002 │ write, denyoom, fast │ 24    │ 2.66 │ 50.51  │
+│ SET     │ session:web    │ session:web:1003    │ write, denyoom       │ 16    │ 1.77 │ 65.58  │
+│ RPUSH   │ queue:emails   │ queue:emails        │ write, denyoom, fast │ 12    │ 1.33 │ 37.22  │
+│ HGETALL │ cart:items     │ cart:items:1008     │ readonly             │ 6     │ 0.66 │ 9.97   │
+└─────────┴────────────────┴─────────────────────┴──────────────────────┴───────┴──────┴────────┘
+```
+
 ### Options
 
 | Option                 | Default | Description                                                                                             |
